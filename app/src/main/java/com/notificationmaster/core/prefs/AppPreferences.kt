@@ -267,7 +267,9 @@ object AppPreferences {
         // W23-instrument：archive 入口 / detail 兩段式 / 封存匯出 timing
         "ArchiveHome", "Detail", "Export",
         // W24a：搜尋切片掃描 timing
-        "Search"
+        "Search",
+        // W25f：冷啟時間軸（Activity / Fragment / ViewModel / NLS / INITIAL）
+        "Startup"
     )
 
     /**

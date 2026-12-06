@@ -16,6 +16,7 @@ import com.notificationmaster.ui.widget.NotificationWidgetProvider
 import com.notificationmaster.core.InitialReconciler
 import com.notificationmaster.core.NotificationExtractor
 import com.notificationmaster.core.RankingProcessor
+import com.notificationmaster.core.debug.ProfileLogger
 import com.notificationmaster.core.cache.PendingIntentCache
 import com.notificationmaster.core.alert.AlertData
 import com.notificationmaster.core.alert.PersistentAlertManager
@@ -134,6 +135,8 @@ class NotificationCaptureService : NotificationListenerService() {
     override fun onCreate() {
         super.onCreate()
         Log.d(TAG, "Service created")
+        // W25f：冷啟時間軸（與 App / MainActivity / Timeline 的 Startup log 對照）
+        ProfileLogger.append("Startup", "NLS onCreate")
 
         database = NotificationMasterApp.getInstance().database
         extractor = NotificationExtractor(this)
@@ -206,6 +209,7 @@ class NotificationCaptureService : NotificationListenerService() {
     override fun onListenerConnected() {
         super.onListenerConnected()
         Log.i(TAG, "Listener connected")
+        ProfileLogger.append("Startup", "NLS onListenerConnected")
         isConnected = true
 
         // 同步捕獲快照（在回呼的 binder thread 上，此時 activeNotifications 一定可用）
@@ -234,6 +238,7 @@ class NotificationCaptureService : NotificationListenerService() {
 
         // 擷取所有現有通知（標記為 INITIAL），使用快照而非重新呼叫 getter
         Log.i(TAG, "Processing ${snapshot.size} existing notifications")
+        ProfileLogger.append("Startup", "NLS connected handled snapshot=${snapshot.size}")
         serviceScope.launch {
             processInitialNotifications(snapshot, rankingSnapshot, "onListenerConnected")
         }
@@ -310,6 +315,8 @@ class NotificationCaptureService : NotificationListenerService() {
         caller: String
     ): Unit = initialProcessingMutex.withLock {
         _isProcessingInitial.value = true
+        val initialT0 = System.currentTimeMillis()
+        ProfileLogger.append("Startup", "INITIAL start caller=$caller n=${notifications.size}")
         try {
         var newCount = 0
         var skipCount = 0
@@ -368,6 +375,10 @@ class NotificationCaptureService : NotificationListenerService() {
         }
         } finally {
             _isProcessingInitial.value = false
+            ProfileLogger.append(
+                "Startup",
+                "INITIAL done caller=$caller took=${System.currentTimeMillis() - initialT0}ms"
+            )
         }
     }
 

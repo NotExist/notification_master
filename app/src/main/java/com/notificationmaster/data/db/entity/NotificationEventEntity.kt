@@ -91,7 +91,11 @@ object RemovalReasonCategory {
         )
     ],
     indices = [
-        Index(value = ["notification_key"]),
+        // W25d：去重覆蓋 index — 取代單欄 notification_key（前綴仍服務 FK 與 key 查詢）。
+        // dedup 內層 `GROUP BY notification_key` + `MAX(event_time)` + `event_type != 'REMOVED'`
+        // + 取 post_time 排序皆可只讀 index、不回表讀寬列（event_raw_json 平均數 KB）；
+        // 修前每列回表，冷快取首屏 10s（profile log 78098ee）
+        Index(value = ["notification_key", "event_time", "event_type", "post_time"]),
         Index(value = ["event_time"]),
         Index(value = ["event_type"]),
         Index(value = ["package_name"]),

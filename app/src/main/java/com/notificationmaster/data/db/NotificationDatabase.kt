@@ -31,6 +31,9 @@ import com.notificationmaster.data.db.entity.RankingSnapshotEntity
  * Plan 2 完整版（v3）：events 為主、record 聚合錨點、ranking 獨立軌道。
  * NotificationEntity / NotificationDao 已於 Phase 9-7 完全移除（舊 v2 內仍含 notifications 表，
  * 升級到 v3 透過 fallbackToDestructiveMigration 全表重建）。
+ *
+ * v4（W25d）：notification_events 去重覆蓋 index 取代單欄 notification_key index。
+ * 未 release，仍走 fallbackToDestructiveMigration（升級清資料；需要沿用者先匯出備份再匯入）。
  */
 @Database(
     entities = [
@@ -44,7 +47,7 @@ import com.notificationmaster.data.db.entity.RankingSnapshotEntity
         ChannelEntity::class,
         DeviceStateEntity::class
     ],
-    version = 3,
+    version = 4,
     exportSchema = true
 )
 @TypeConverters(Converters::class)

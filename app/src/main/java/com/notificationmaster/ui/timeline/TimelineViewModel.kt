@@ -566,6 +566,7 @@ class TimelineViewModel(
     val state: StateFlow<TimelineLoadState> = loadState
 
     init {
+        ProfileLogger.append("Startup", "TimelineViewModel init")
         viewModelScope.launch {
             // 把舊 state 公式 log 對齊新結構，方便 log 觀察各維度變化
             loadState.collect { s ->

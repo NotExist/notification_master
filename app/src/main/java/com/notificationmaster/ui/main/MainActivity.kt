@@ -11,6 +11,7 @@ import androidx.navigation.ui.AppBarConfiguration
 import androidx.navigation.ui.setupActionBarWithNavController
 import androidx.navigation.ui.setupWithNavController
 import com.notificationmaster.R
+import com.notificationmaster.core.debug.ProfileLogger
 import com.notificationmaster.core.prefs.AppPreferences
 import com.notificationmaster.databinding.ActivityMainBinding
 import com.notificationmaster.ui.detail.NotificationDetailFragmentArgs
@@ -23,6 +24,8 @@ class MainActivity : AppCompatActivity() {
     private lateinit var binding: ActivityMainBinding
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        // W25f：冷啟時間軸 — 量 process 起點到 Timeline 首次訂閱之間的空白落在哪
+        ProfileLogger.append("Startup", "MainActivity onCreate start restored=${savedInstanceState != null}")
         super.onCreate(savedInstanceState)
 
         binding = ActivityMainBinding.inflate(layoutInflater)
@@ -47,6 +50,12 @@ class MainActivity : AppCompatActivity() {
         binding.bottomNav.doOnLayout { bottomNav ->
             findViewById<View>(R.id.nav_host_fragment).updatePadding(bottom = bottomNav.height)
         }
+        ProfileLogger.append("Startup", "MainActivity onCreate end")
+    }
+
+    override fun onResume() {
+        super.onResume()
+        ProfileLogger.append("Startup", "MainActivity onResume")
     }
 
     private fun setupNavigation() {

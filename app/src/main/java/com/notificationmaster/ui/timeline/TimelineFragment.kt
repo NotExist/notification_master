@@ -11,6 +11,7 @@ import android.util.Log
 import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
+import androidx.core.view.doOnNextLayout
 import androidx.fragment.app.Fragment
 import androidx.fragment.app.viewModels
 import androidx.lifecycle.lifecycleScope
@@ -101,7 +102,9 @@ class TimelineFragment : Fragment() {
 
     override fun onViewCreated(view: View, savedInstanceState: Bundle?) {
         super.onViewCreated(view, savedInstanceState)
+        ProfileLogger.append("Startup", "TimelineFragment onViewCreated")
         RuleRepository.load(requireContext())
+        ProfileLogger.append("Startup", "TimelineFragment RuleRepository.load done")
 
         setupRecyclerView()
         setupFilterInput()
@@ -835,11 +838,11 @@ class TimelineFragment : Fragment() {
         // 共用 viewport distance 判斷邏輯。cooldown 結束時 state Flow emit → renderList
         // 重跑 → maybeAutoLoadNext 讀當前 RecyclerView lastVisible：footer 仍在底部
         // viewport 就自動續載；user 已滑離底部則停留 footer=Pending 等下次互動。
-        maybeAutoLoadNext(
-            filterText = input.filterText,
-            state = input.state,
-            scrollDistance = null
-        )
+        //
+        // W25e：改於 [submitWithFooter] 的 commit callback 之後才判斷 — 修前在此直接呼叫，
+        // 此時 submitList 的非同步 diff 尚未套用，`itemCount - lastVisible` 讀到舊 itemCount
+        // （例：已送出 82 筆、adapter 仍 32 筆 → 距底 26 ≤ 30）誤判到底而多續載一頁
+        // （profile log 78098ee：30→80 後立刻再 80→130）
     }
 
     /**
@@ -918,6 +921,19 @@ class TimelineFragment : Fragment() {
                 binding.recyclerView.layoutManager?.onRestoreInstanceState(it)
                 pendingScrollRestore = null
             }
+            // W25e：diff 已套用（itemCount 為新值）；diff dispatch 會 requestLayout，等該次
+            // layout 完成才讀 lastVisible（post 不保證排在 layout 之後）。無待處理 layout
+            // （如內容未變）則直接 post。state / filterText 取執行當下的值
+            val rv = binding.recyclerView
+            val check = Runnable {
+                if (_binding == null) return@Runnable
+                maybeAutoLoadNext(
+                    filterText = viewModel.filterText.value,
+                    state = viewModel.loadState.value,
+                    scrollDistance = null
+                )
+            }
+            if (rv.isLayoutRequested) rv.doOnNextLayout { check.run() } else rv.post(check)
         }
     }
 

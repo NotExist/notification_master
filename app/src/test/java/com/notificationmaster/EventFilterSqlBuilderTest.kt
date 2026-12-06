@@ -53,6 +53,28 @@ class EventFilterSqlBuilderTest {
             sql.contains("GROUP BY e.notification_key"))
     }
 
+    @Test
+    fun `deduplicate with limit pushes ORDER BY and LIMIT into subquery (W25d)`() {
+        val sql = sqlOf(EventFilterSpec.Deduplicated.copy(limit = 30)).replace(Regex("\\s+"), " ")
+        // 子查詢帶出排序欄，並在子查詢內先排序取前 N 個 id
+        assertTrue("expected order column in subquery: $sql",
+            sql.contains("SELECT e.id, e.post_time, MAX(e.event_time)"))
+        assertTrue("expected LIMIT inside id IN (...): $sql",
+            sql.contains("GROUP BY e.notification_key ) ORDER BY post_time DESC, id DESC LIMIT 30 )"))
+        // 外層仍依原排序重排、不再帶 LIMIT
+        assertTrue("expected outer ORDER BY without LIMIT: $sql",
+            sql.endsWith(") ORDER BY post_time DESC, id DESC"))
+    }
+
+    @Test
+    fun `deduplicate with limit selects matching order column (W25d)`() {
+        val sql = sqlOf(
+            EventFilterSpec.Deduplicated.copy(limit = 10, orderBy = OrderBy.CaptureTimeAsc)
+        ).replace(Regex("\\s+"), " ")
+        assertTrue(sql.contains("SELECT e.id, e.capture_time, MAX(e.event_time)"))
+        assertTrue(sql.contains("ORDER BY capture_time ASC, id ASC LIMIT 10"))
+    }
+
     // ===== timeFrom/timeTo =====
 
     @Test
