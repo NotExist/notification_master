@@ -6,6 +6,7 @@ import android.os.Build
 import android.service.notification.NotificationListenerService
 import android.util.Log
 import androidx.core.app.NotificationManagerCompat
+import com.notificationmaster.core.debug.ProfileLogger
 import com.notificationmaster.service.NotificationCaptureService
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
@@ -75,6 +76,7 @@ object NlsConnectionManager {
                         val cn = ComponentName(appContext, NotificationCaptureService::class.java)
                         NotificationListenerService.requestRebind(cn)
                         Log.d(TAG, "requestRebind sent (attempt ${attempt + 1})")
+                        ProfileLogger.append("Startup", "requestRebind sent attempt=${attempt + 1}")
                     } catch (e: Exception) {
                         Log.w(TAG, "requestRebind failed", e)
                     }

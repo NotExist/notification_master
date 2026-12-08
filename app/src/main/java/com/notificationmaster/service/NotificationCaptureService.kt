@@ -98,6 +98,8 @@ class NotificationCaptureService : NotificationListenerService() {
     companion object {
         private const val TAG = "NotificationCapture"
         private const val RANKING_TRIGGER_NOTIFICATION_ID = 900_002
+        /** W25g：IN (...) 批次查詢每批 key 數（低於 SQLite 舊版 999 變數上限） */
+        private const val SQL_IN_CHUNK_SIZE = 500
 
         @Volatile
         var isConnected = false
@@ -190,6 +192,7 @@ class NotificationCaptureService : NotificationListenerService() {
     override fun onDestroy() {
         super.onDestroy()
         Log.d(TAG, "Service destroyed")
+        ProfileLogger.append("Startup", "NLS onDestroy")
 
         alertManager.stopAlert()
         pendingDismissJobs.values.forEach { it.cancel() }
@@ -203,7 +206,13 @@ class NotificationCaptureService : NotificationListenerService() {
 
     override fun onBind(intent: Intent?): IBinder? {
         Log.d(TAG, "Service bound")
+        ProfileLogger.append("Startup", "NLS onBind action=${intent?.action}")
         return super.onBind(intent)
+    }
+
+    override fun onUnbind(intent: Intent?): Boolean {
+        ProfileLogger.append("Startup", "NLS onUnbind")
+        return super.onUnbind(intent)
     }
 
     override fun onListenerConnected() {
@@ -247,6 +256,7 @@ class NotificationCaptureService : NotificationListenerService() {
     override fun onListenerDisconnected() {
         super.onListenerDisconnected()
         Log.w(TAG, "Listener disconnected")
+        ProfileLogger.append("Startup", "NLS onListenerDisconnected")
         PendingIntentCache.clear()
         isConnected = false
         isRankingMapPopulated = false
@@ -322,6 +332,25 @@ class NotificationCaptureService : NotificationListenerService() {
         var skipCount = 0
         val initialKeys = mutableSetOf<String>()
         var revivedCount = 0
+
+        // W25g：批次預取 record 存在性 / 最新事件型別 / channel，取代逐筆 getByKey +
+        // getLatestEventByKey + getByPackageAndChannelId（400 則 ≈ 1200 次往返）。
+        // 預取只當篩子：要寫入的少數（new / revived）寫前再逐筆確認，避免 POSTED
+        // 在預取後才建 record 而多寫一筆 INITIAL。
+        val allKeys = notifications.map { ApiVersionHelper.getNotificationKey(it) }.distinct()
+        val existingKeys = HashSet<String>()
+        val latestTypes = HashMap<String, EventType>()
+        for (chunk in allKeys.chunked(SQL_IN_CHUNK_SIZE)) {
+            for (row in database.notificationEventDao().getRecordLatestTypeByKeysSync(chunk)) {
+                existingKeys.add(row.notificationKey)
+                latestTypes[row.notificationKey] = row.eventType
+            }
+        }
+        val channelsByKey = if (ApiVersionHelper.supportsNotificationChannel() && rankingMap != null) {
+            database.channelDao().getAllChannelsSync().associateBy { "${it.packageName}|${it.channelId}" }
+        } else emptyMap()
+        val prefetchMs = System.currentTimeMillis() - initialT0
+
         for (sbn in notifications) {
             try {
                 val key = ApiVersionHelper.getNotificationKey(sbn)
@@ -331,40 +360,55 @@ class NotificationCaptureService : NotificationListenerService() {
                 // 舊通知在 Detail 頁會全部顯示灰燈（即便 token 仍在 shade 中有效）。
                 cachePendingIntents(sbn)
 
-                val existingRecord = database.notificationRecordDao().getByKey(key)
-                if (existingRecord != null) {
+                if (key in existingKeys) {
                     // Phase 31u：record 已存在但檢查 lastEvent 是否 REMOVED — 若是表示
                     // 本機認為已移除但 sbn 仍在系統內（重啟 / 沒電 / OEM 凍結後復活、
                     // 或 Android 系統允許「dismiss 後同 key 又出現」）→ 寫新 INITIAL
                     // event 「復活」，否則 timeline 永遠顯示已移除。
-                    val lastEvent = database.notificationEventDao().getLatestEventByKey(key)
-                    if (lastEvent?.eventType == EventType.REMOVED) {
+                    if (latestTypes[key] == EventType.REMOVED &&
+                        database.notificationEventDao().getLatestEventByKey(key)?.eventType == EventType.REMOVED
+                    ) {
                         processNotification(sbn, EventType.INITIAL, rankingMap)
+                        latestTypes[key] = EventType.INITIAL
                         revivedCount++
                     } else {
                         skipCount++
                         // 補齊 channel 資料（已存在的通知可能 channel name 為 null）
-                        if (ApiVersionHelper.supportsNotificationChannel() && rankingMap != null) {
+                        val chId = if (ApiVersionHelper.supportsNotificationChannel()) sbn.notification.channelId else null
+                        if (rankingMap != null && chId != null &&
+                            channelsByKey["${sbn.packageName}|$chId"]?.channelName == null
+                        ) {
                             refreshChannelFromRanking(sbn, rankingMap, System.currentTimeMillis())
                         }
                     }
-                } else {
+                } else if (database.notificationRecordDao().getByKey(key) == null) {
                     processNotification(sbn, EventType.INITIAL, rankingMap)
+                    existingKeys.add(key)
+                    latestTypes[key] = EventType.INITIAL
                     newCount++
+                } else {
+                    // 預取後才由 POSTED 建立 → 視同已存在
+                    existingKeys.add(key)
+                    skipCount++
                 }
             } catch (e: Exception) {
                 Log.e(TAG, "$caller: error processing ${sbn.packageName}", e)
             }
         }
         Log.i(TAG, "$caller complete: $newCount new, $revivedCount revived (was REMOVED), $skipCount skipped")
+        val loopMs = System.currentTimeMillis() - initialT0 - prefetchMs
 
         // Phase 31o：INITIAL 結束後全面同步 rankingMap 帶來的 channel（INITIAL 期間
         // rankingMap 可能有也可能沒 — 有的話這裡確保所有 record 對應 channel 都拿到最新
-        // metadata，不需等之後 RANKING_UPDATE）
-        syncRankingMapChannels(rankingMap, System.currentTimeMillis())
+        // metadata，不需等之後 RANKING_UPDATE）。W25g：INITIAL 內的 processNotification
+        // 不再逐則觸發，統一在此跑一次。
+        val syncT0 = System.currentTimeMillis()
+        syncRankingMapChannels(rankingMap, syncT0)
+        val syncMs = System.currentTimeMillis() - syncT0
 
         // Reconciliation：補登錄漏接的 REMOVED（OEM 凍結 / 服務瞬斷情境）
         // 安全保護在 InitialReconciler 內：activeKeys 非空但 initialKeys 為空時跳過
+        val reconcileT0 = System.currentTimeMillis()
         try {
             val reconciled = initialReconciler.reconcile(initialKeys, System.currentTimeMillis())
             if (reconciled > 0) {
@@ -373,6 +417,12 @@ class NotificationCaptureService : NotificationListenerService() {
         } catch (e: Exception) {
             Log.e(TAG, "$caller: reconciliation failed", e)
         }
+        ProfileLogger.append(
+            "Startup",
+            "INITIAL phases caller=$caller new=$newCount revived=$revivedCount skip=$skipCount " +
+                "prefetch=${prefetchMs}ms loop=${loopMs}ms channelSync=${syncMs}ms " +
+                "reconcile=${System.currentTimeMillis() - reconcileT0}ms"
+        )
         } finally {
             _isProcessingInitial.value = false
             ProfileLogger.append(
@@ -416,35 +466,54 @@ class NotificationCaptureService : NotificationListenerService() {
      */
     private suspend fun syncRankingMapChannels(rankingMap: RankingMap?, captureTime: Long) {
         if (!ApiVersionHelper.supportsNotificationChannel() || rankingMap == null) return
-        for (key in rankingMap.orderedKeys) {
+        // W25g：record / channel 批次預取 + 單一 transaction 寫入，取代逐 key 兩次讀 +
+        // 一次獨立 transaction 寫（每則 POSTED/REMOVED/RANKING 都會跑，原本 N≈400 時
+        // 是上千次 DB 往返 + 數百次 commit）。同 channel 多 key 時以最後一個為準（同原行為）。
+        val keys = rankingMap.orderedKeys.toList()
+        if (keys.isEmpty()) return
+        val recordsByKey = HashMap<String, NotificationRecordEntity>()
+        for (chunk in keys.chunked(SQL_IN_CHUNK_SIZE)) {
+            database.notificationRecordDao().getByKeysSync(chunk).associateByTo(recordsByKey) { it.notificationKey }
+        }
+        val existingChannels = database.channelDao().getAllChannelsSync()
+            .mapTo(HashSet()) { "${it.packageName}|${it.channelId}" }
+        val updates = LinkedHashMap<String, Triple<String, String, android.app.NotificationChannel>>()
+        for (key in keys) {
             val ranking = Ranking()
             if (!rankingMap.getRanking(key, ranking)) continue
             val ch = ranking.channel ?: continue
-            val rec = database.notificationRecordDao().getByKey(key) ?: continue
-            val pkgName = rec.packageName
+            val rec = recordsByKey[key] ?: continue
             val chId = rec.channelId ?: continue
-            val existing = database.channelDao().getByPackageAndChannelId(pkgName, chId) ?: continue
-            database.channelDao().syncChannelInfo(
-                packageName = pkgName,
-                channelId = chId,
-                channelName = ch.name?.toString(),
-                description = ch.description,
-                importance = ch.importance,
-                groupId = ch.group,
-                showBadge = ch.canShowBadge(),
-                canBubble = if (ApiVersionHelper.supportsBubbles()) ch.canBubble() else false,
-                soundUri = ch.sound?.toString(),
-                vibratePattern = ch.vibrationPattern?.let {
-                    org.json.JSONArray(it.toList()).toString()
-                },
-                lightColor = ch.lightColor,
-                lockScreenVisibility = ch.lockscreenVisibility,
-                isBlocked = ch.importance == android.app.NotificationManager.IMPORTANCE_NONE,
-                updateTime = captureTime
-            )
-            // ChannelEntity 不存在的 key 由各自 callback 的 processNotification 路徑負責新建；
-            // 此 helper 只 sync 既存 entity，避免重複 insert 邏輯
+            val chKey = "${rec.packageName}|$chId"
+            if (chKey !in existingChannels) continue
+            updates.remove(chKey)
+            updates[chKey] = Triple(rec.packageName, chId, ch)
         }
+        if (updates.isEmpty()) return
+        database.withTransaction {
+            for ((pkgName, chId, ch) in updates.values) {
+                database.channelDao().syncChannelInfo(
+                    packageName = pkgName,
+                    channelId = chId,
+                    channelName = ch.name?.toString(),
+                    description = ch.description,
+                    importance = ch.importance,
+                    groupId = ch.group,
+                    showBadge = ch.canShowBadge(),
+                    canBubble = if (ApiVersionHelper.supportsBubbles()) ch.canBubble() else false,
+                    soundUri = ch.sound?.toString(),
+                    vibratePattern = ch.vibrationPattern?.let {
+                        org.json.JSONArray(it.toList()).toString()
+                    },
+                    lightColor = ch.lightColor,
+                    lockScreenVisibility = ch.lockscreenVisibility,
+                    isBlocked = ch.importance == android.app.NotificationManager.IMPORTANCE_NONE,
+                    updateTime = captureTime
+                )
+            }
+        }
+        // ChannelEntity 不存在的 key 由各自 callback 的 processNotification 路徑負責新建；
+        // 此 helper 只 sync 既存 entity，避免重複 insert 邏輯
     }
 
     override fun onNotificationPosted(sbn: StatusBarNotification, rankingMap: RankingMap?) {
@@ -680,7 +749,8 @@ class NotificationCaptureService : NotificationListenerService() {
 
         // Phase 31o：全面同步 rankingMap 帶來的所有 channel metadata（不只當前 sbn 對應的）。
         // 在當前 sbn 的 channel update + Widget notify 之後，避免影響主流程時序。
-        syncRankingMapChannels(rankingMap, captureTime)
+        // W25g：INITIAL 批次由 processInitialNotifications 結尾統一跑一次（避免 O(N²)）。
+        if (eventType != EventType.INITIAL) syncRankingMapChannels(rankingMap, captureTime)
 
         // 通知 Widget 更新
         NotificationWidgetProvider.notifyUpdate(this@NotificationCaptureService)

@@ -62,7 +62,8 @@ interface NotificationEventDao {
     @Query("SELECT * FROM notification_events WHERE notification_key = :key ORDER BY event_time ASC")
     suspend fun getEventsByKeySync(key: String): List<NotificationEventEntity>
 
-    @Query("SELECT * FROM notification_events WHERE notification_key = :key ORDER BY event_time DESC LIMIT 1")
+    // W25g：同毫秒以 id 晚者為準（確定性，與 getRecordLatestTypeByKeysSync 一致）
+    @Query("SELECT * FROM notification_events WHERE notification_key = :key ORDER BY event_time DESC, id DESC LIMIT 1")
     suspend fun getLatestEventByKey(key: String): NotificationEventEntity?
 
     /**
@@ -176,6 +177,25 @@ interface NotificationEventDao {
         )
     """)
     suspend fun getLatestEventByKeysSync(keys: List<String>): List<NotificationEventEntity>
+
+    /**
+     * W25g：INITIAL 批次預取 — 已有 record 的 key 及其最新事件型別（一次取代逐筆
+     * getByKey + getLatestEventByKey）。子查詢排序與 [getLatestEventByKey] 一致
+     * （event_time 同毫秒以 id 晚者為準），走去重覆蓋 index seek。
+     * 無事件的 record（理論上不存在）不列出，由呼叫端寫前逐筆確認兜底。
+     * 呼叫端自行 chunk 控制 SQLite 變數上限。
+     */
+    @Query("""
+        SELECT * FROM (
+            SELECT r.notification_key AS notificationKey,
+                   (SELECT e.event_type FROM notification_events e
+                    WHERE e.notification_key = r.notification_key
+                    ORDER BY e.event_time DESC, e.id DESC LIMIT 1) AS eventType
+            FROM notification_records r
+            WHERE r.notification_key IN (:keys)
+        ) WHERE eventType IS NOT NULL
+    """)
+    suspend fun getRecordLatestTypeByKeysSync(keys: List<String>): List<KeyLatestEventType>
 
     /**
      * UI 搜尋（標題 / 內文 / raw 全文 / 媒體檔名 LIKE）。
@@ -348,6 +368,12 @@ data class EventIdentity(
     /** 去重比對鍵 */
     fun key(): String = "$notificationKey|${eventType.name}|$eventTime|$contentHash"
 }
+
+/** W25g：record key + 最新事件型別投影（INITIAL 批次預取） */
+data class KeyLatestEventType(
+    val notificationKey: String,
+    val eventType: com.notificationmaster.data.db.entity.EventType
+)
 
 /** W23q：per-package 聚合（匯入後重建 app_sources 用） */
 data class PackageAggregate(val packageName: String, val cnt: Int, val firstTime: Long, val lastTime: Long)

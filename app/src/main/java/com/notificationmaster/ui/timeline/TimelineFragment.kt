@@ -606,6 +606,10 @@ class TimelineFragment : Fragment() {
             }
             Log.d(TAG, "swipeRefresh: permissionGranted=$wasPermissionGranted, " +
                 "serviceConnected=${NotificationCaptureService.isConnected}")
+            ProfileLogger.append(
+                "Startup",
+                "swipeRefresh granted=$wasPermissionGranted connected=${NotificationCaptureService.isConnected}"
+            )
             if (wasPermissionGranted) {
                 if (NotificationCaptureService.isConnected) {
                     NotificationCaptureService.getInstance()?.captureActiveNotifications()
